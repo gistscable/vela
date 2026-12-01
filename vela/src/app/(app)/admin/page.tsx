@@ -1,3 +1,13 @@
+import { AdminModeSwitch } from "@/components/admin/AdminModeSwitch";
+import { getAdminMode } from "@/lib/admin-mode-preference";
+import { AdminNavigation } from "@/components/admin/AdminNavigation";
+import { PaymentAmount } from "@/components/admin/PaymentAmount";
+import { CustomerSelector } from "@/components/admin/CustomerSelector";
+import { ApprovalControl } from "@/components/admin/ApprovalControl";
+import { TelegramSandbox } from "@/components/admin/TelegramSandbox";
+import { postingWindow, formatEastern } from "@/lib/business-calendar";
+import { paymentNeedsSchedule } from "@/lib/payment-workflow";
+import { notificationMessage, telegramConfiguration } from "@/lib/telegram";
 import type { Metadata } from "next";
 import { CheckCircle2, Clock3, ShieldCheck } from "lucide-react";
 import { requireAdmin } from "@/lib/auth";
@@ -12,6 +22,10 @@ import { Alert, Button, Input, Panel, PasswordInput, Select, Textarea } from "@/
 export const metadata: Metadata = { title: "Admin approvals — FMB" };
 
 const NOTICES: Record<string, { tone: "success" | "error" | "info" | "warn"; title: string; body: string }> = {
+  "mode-changed": { tone: "warn", title: "Review the current approval mode", body: "Your mode changed in another tab or the form is outdated. No approval was applied. Review and confirm again in the mode shown below." },
+  scheduled: { tone: "success", title: "Payment approved and scheduled", body: "The payment is Processing. Balances will change only when the scheduled posting succeeds." },
+  "schedule-error": { tone: "error", title: "Review the posting schedule", body: "Choose an eligible business day within the next year. Later dates require a reason of at least five characters. Cutoffs are checked again at approval." },
+  "balance-capacity": { tone: "error", title: "Balance capacity exceeded", body: "The payment cannot be posted within the ledger's supported balance range. No change was made." },
   approved: { tone: "success", title: "Transaction approved", body: "The entry was posted to the selected account balances." },
   rejected: { tone: "info", title: "Transaction rejected", body: "The entry was not posted. Account balances did not change." },
   unavailable: { tone: "info", title: "Already reviewed", body: "That transaction is no longer waiting for a decision." },
@@ -60,10 +74,13 @@ const NOTICES: Record<string, { tone: "success" | "error" | "info" | "warn"; tit
 };
 
 const SECTIONS = [
+  { id: "overview", label: "Overview" },
   { id: "approvals", label: "Approvals" },
-  { id: "payments", label: "Payments" },
-  { id: "customers", label: "Customers & security" },
-  { id: "activity", label: "Account activity" },
+  { id: "customers", label: "Customers" },
+  { id: "scheduled", label: "Scheduled payments" },
+  { id: "enroll", label: "Enroll customer" },
+  { id: "bulk", label: "Bulk payments" },
+  { id: "telegram", label: "Telegram & worker" },
 ];
 
 function SectionHeading({ title, description }: { title: string; description: string }) {
@@ -75,12 +92,17 @@ function SectionHeading({ title, description }: { title: string; description: st
   );
 }
 
-export default async function AdminPage({ searchParams }: { searchParams: Promise<{ notice?: string; account?: string }> }) {
+export default async function AdminPage({ searchParams }: { searchParams: Promise<{ notice?: string; account?: string; customer?: string; view?: string; filter?: string }> }) {
   const admin = await requireAdmin();
+  const mode = await getAdminMode(admin.id);
+  const realLife = mode === "REAL_LIFE";
   const params = await searchParams;
   const today = new Date().toISOString().slice(0, 10);
+  const customerId = String(params.customer || "");
+  const view = SECTIONS.some(s => s.id === params.view) ? params.view! : params.notice ? "approvals" : "overview";
+  const filter = params.filter || "all";
   const selectedAccountId = String(params.account ?? "").trim();
-  const [pendingRows, accounts, allCustomerAccounts, externalAccounts, enrollmentApplications, productApplications, authenticatorUsers, customers, activityRows] = await Promise.all([
+  const [pendingRows, rawAccounts, rawCustomerAccounts, externalAccounts, enrollmentApplications, productApplications, rawAuthenticatorUsers, rawCustomers, activityRows] = await Promise.all([
     db.transaction.findMany({
       where: { status: "PENDING_APPROVAL" },
       include: { account: { include: { user: { select: { id: true, firstName: true, lastName: true, email: true } } } } },
@@ -115,26 +137,36 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
       take: 100,
     }),
     db.user.findMany({
-      where: { enrollmentStatus: "APPROVED", mfaEnabled: true },
+      where: { enrollmentStatus: "APPROVED", mfaEnabled: true, id: customerId || "__no_customer__" },
       select: { id: true, email: true, firstName: true, lastName: true, role: true },
       orderBy: [{ role: "asc" }, { lastName: "asc" }, { firstName: "asc" }],
       take: 100,
     }),
     db.user.findMany({
       where: { role: "CUSTOMER", enrollmentStatus: "APPROVED" },
-      select: { id: true, email: true, firstName: true, lastName: true, historyPaused: true, historyPausedAt: true, accessLocked: true, lockReason: true, lockedAt: true },
+      select: { id: true, email: true, username: true, firstName: true, lastName: true, historyPaused: true, historyPausedAt: true, accessLocked: true, lockReason: true, lockedAt: true },
       orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
-      take: 100,
     }),
     selectedAccountId
       ? db.transaction.findMany({
-          where: { accountId: selectedAccountId },
+          where: { accountId: selectedAccountId, account: { userId: customerId || "__no_customer__" } },
           include: { account: { include: { user: { select: { firstName: true, lastName: true, email: true } } } } },
           orderBy: { createdAt: "desc" },
           take: 75,
         })
       : Promise.resolve([]),
   ]);
+  const accounts = view === "bulk" ? rawAccounts : rawAccounts.filter(a => a.userId === customerId);
+  const allCustomerAccounts = rawCustomerAccounts.filter(a => a.userId === customerId);
+  const customers = rawCustomers.filter(c => c.id === customerId);
+  const authenticatorUsers = rawAuthenticatorUsers;
+  const [scheduledRows, notifications, heartbeat] = await Promise.all([
+    db.transaction.findMany({ where: { status: "PROCESSING" }, include: { account: { include: { user: true } } }, orderBy: { scheduledFor: "asc" } }),
+    db.adminNotification.findMany({ orderBy: { createdAt: "desc" }, take: 30 }),
+    db.processorEvent.findUnique({ where: { id: "workflow-heartbeat" } }),
+  ]);
+  const telegram = telegramConfiguration();
+  const mockMessages = view === "telegram" && telegram.mock ? await Promise.all(notifications.map(n => notificationMessage(n))) : [];
   type PendingRow = (typeof pendingRows)[number];
   type PendingGroup = { key: string; rows: PendingRow[]; createdAt: Date };
 
@@ -149,21 +181,22 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
   const notice = params.notice ? NOTICES[params.notice] : undefined;
   const pendingTotal = queue.length + enrollmentApplications.length + productApplications.length + externalAccounts.length;
   const summary = [
-    { label: "Transactions", count: queue.length, href: "#approvals" },
-    { label: "Enrollments", count: enrollmentApplications.length, href: "#approvals" },
-    { label: "Account & card applications", count: productApplications.length, href: "#approvals" },
-    { label: "External accounts", count: externalAccounts.length, href: "#approvals" },
+    { label: "Transactions", count: queue.length, href: "?view=approvals&filter=payments" },
+    { label: "Enrollments", count: enrollmentApplications.length, href: "?view=approvals&filter=enrollments" },
+    { label: "Account & card applications", count: productApplications.length, href: "?view=approvals&filter=products" },
+    { label: "External accounts", count: externalAccounts.length, href: "?view=approvals&filter=external" },
   ];
 
   return (
-    <div className="space-y-6">
+    <div data-admin-mode={mode} className={`space-y-6 rounded-lg border-2 p-3 sm:p-5 ${realLife ? "border-teal-600 bg-teal-50" : "border-gray-200 bg-white"}`}>
       <PageHeader
-        title="Admin approvals"
+        title="Admin workspace"
         subtitle={`Signed in as ${admin.email} · ${pendingTotal} item${pendingTotal === 1 ? "" : "s"} awaiting review`}
       />
+      <AdminModeSwitch mode={mode} context={{ view, customer: customerId, account: selectedAccountId, filter: params.filter }} />
       {notice && <Alert tone={notice.tone} title={notice.title}>{notice.body}</Alert>}
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" data-testid="admin-summary">
+      <div className={`${view === "overview" ? "grid" : "hidden"} grid-cols-2 gap-3 lg:grid-cols-4`} data-testid="admin-summary">
         {summary.map((item) => (
           <a key={item.label} href={item.href} className="block border border-gray-300 bg-white px-4 py-3 shadow-panel hover:border-bank-navy">
             <p className="text-[10px] font-bold uppercase tracking-wide text-gray-500">{item.label}</p>
@@ -173,15 +206,22 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
         ))}
       </div>
 
-      <nav aria-label="Admin sections" className="sticky top-0 z-10 -mx-1 flex flex-wrap gap-1 border border-gray-300 bg-white px-2 py-1.5 shadow-panel">
-        {SECTIONS.map((section) => (
-          <a key={section.id} href={`#${section.id}`} className="rounded px-3 py-1.5 text-[11.5px] font-semibold text-bank-navy hover:bg-bank-sand">{section.label}</a>
-        ))}
-      </nav>
+      <AdminNavigation sections={SECTIONS} view={view} customerId={customerId} />
 
-      <section id="approvals" className="scroll-mt-20 space-y-4">
-        <SectionHeading title="Approvals" description="Everything waiting on an administrator decision." />
-        <Panel title="Enroll new customer" bodyClassName="p-5">
+      {view === "overview" && <div className="grid gap-4 md:grid-cols-2">
+        <Panel title="Review requests" bodyClassName="p-5"><p className="text-sm text-gray-600">{pendingTotal} requests need attention. Review payments, enrollments, product applications and linked external accounts in one focused queue.</p><a href="?view=approvals" className="mt-4 inline-block text-sm font-bold text-bank-link underline">Open approvals →</a></Panel>
+        <Panel title="Manage a customer" bodyClassName="p-5"><p className="text-sm text-gray-600">Find a customer, review their accounts, record a direct payment, or manage access. Only the selected customer's controls are shown.</p><a href="?view=customers" className="mt-4 inline-block text-sm font-bold text-bank-link underline">Find a customer →</a></Panel>
+        <Panel title="Scheduled payments" bodyClassName="p-5"><p className="text-sm text-gray-600">{new Set(scheduledRows.map(r => r.reference || r.id)).size} payments processing. {scheduledRows.filter(r => r.postingError).length} entries need attention.</p><a href="?view=scheduled" className="mt-4 inline-block text-sm font-bold text-bank-link underline">View schedule →</a></Panel>
+        <Panel title="Automation status" bodyClassName="p-5"><p className="text-sm text-gray-600">Telegram: {telegram.mock ? "local simulator" : telegram.ready ? "configured" : "not configured"}. Worker last ran: {heartbeat ? formatEastern(heartbeat.createdAt) : "not yet"}.</p><a href="?view=telegram" className="mt-4 inline-block text-sm font-bold text-bank-link underline">Telegram & worker →</a></Panel>
+      </div>}
+      {view === "customers" && <>
+        <CustomerSelector customers={rawCustomers} selected={customerId} />
+        {customerId && <Panel title="Customer accounts" bodyClassName="p-4"><div className="grid gap-3 sm:grid-cols-2">{allCustomerAccounts.map(a => <a key={a.id} href={`?view=customers&customer=${customerId}&account=${a.id}`} className="rounded border p-3 text-xs"><strong className="block text-bank-navy">{a.name} · •••• {a.accountNumber.slice(-4)}</strong><span className="mt-1 block text-gray-500">{a.status} · Posted balance {formatCents(a.balance)}</span></a>)}</div></Panel>}
+      </>}
+      <section hidden={!["approvals", "enroll"].includes(view)} id="approvals" className="scroll-mt-20 space-y-4">
+        <SectionHeading title={view === "enroll" ? "Enroll customer" : "Approvals"} description={realLife ? "Real-life mode: customer payments follow the approved posting schedule. Direct admin payments and non-payment approvals are immediate." : "Normal mode: new approvals take effect immediately. Existing scheduled payments keep their approved dates."} />
+        {view === "approvals" && <nav aria-label="Approval filters" className="flex flex-wrap gap-2">{["all", "payments", "enrollments", "products", "external"].map(f => <a key={f} aria-current={filter === f ? "page" : undefined} href={`?view=approvals&filter=${f}`} className={`rounded-full border px-3 py-1.5 text-xs capitalize ${filter === f ? "bg-bank-navy text-white" : "bg-white text-bank-navy"}`}>{f === "all" ? "All requests" : f}</a>)}</nav>}
+        <div hidden={view !== "enroll"}><Panel title="Enroll new customer" bodyClassName="p-5">
           <p className="mb-4 text-[11px] leading-relaxed text-gray-600">Create a customer account directly. This is the only way to enroll now that public self-enrollment is disabled. The customer can sign in immediately with the Username / User ID and passcode you set.</p>
           <form action={adminEnrollCustomerAction} className="space-y-3">
             <div className="grid gap-3 sm:grid-cols-2">
@@ -204,7 +244,8 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
             <Button type="submit" variant="navy" className="w-full">Enroll customer</Button>
           </form>
         </Panel>
-      <Panel title="Transactions awaiting approval" bodyClassName="p-0">
+        </div>
+      <div hidden={view !== "approvals" || !["all", "payments"].includes(filter)}><Panel title="Transactions needing review" bodyClassName="p-0">
         {queue.length === 0 ? (
           <div className="px-5 py-10 text-center">
             <CheckCircle2 className="mx-auto h-7 w-7 text-emerald-700" />
@@ -219,7 +260,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
               const isAdminPayment = primary.reference?.startsWith("adminach_") || primary.reference?.startsWith("adminwire_");
               const dateLabel = isAdminPayment ? "Activity date" : "Submitted";
               return (
-                <article key={group.key} data-testid="approval-group" data-group-key={group.key} className="px-4 py-4 sm:px-5">
+                <article key={group.key} data-testid="approval-group" data-group-key={group.key} className="px-4 py-4 sm:px-5"><details><summary className="cursor-pointer text-xs font-bold text-bank-navy">Review {method || "payment"} · {group.rows.length} entries · {formatCents(group.rows.reduce((total, row) => total + Math.max(0, row.amount), 0) || Math.abs(primary.amount))} total credits</summary><div className="mt-3">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
                       <p className="flex flex-wrap items-center gap-2 text-[13px] font-bold text-gray-900">
@@ -229,7 +270,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
                       </p>
                       <p className="mt-1 text-[10.5px] text-gray-500">{dateLabel} {formatDateTime(group.createdAt)} · {group.rows.length === 1 ? "1 account entry" : `${group.rows.length} linked account entries`}</p>
                     </div>
-                    <span className="shrink-0 border border-amber-300 bg-amber-50 px-2 py-1 text-[9.5px] font-bold uppercase text-amber-900">Awaiting approval</span>
+                    <span className="shrink-0 border border-amber-300 bg-amber-50 px-2 py-1 text-[9.5px] font-bold uppercase text-amber-900">Needs review</span>
                   </div>
 
                   <div className="mt-3 divide-y divide-gray-100 border border-gray-200 bg-gray-50">
@@ -245,23 +286,20 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
                   </div>
 
                   <div className="mt-3 flex flex-wrap gap-2">
-                    <form action={approveTransactionGroupAction}>
-                      <input type="hidden" name="groupKey" value={group.key} />
-                      <Button type="submit" variant="navy" size="sm">Approve and post</Button>
-                    </form>
+                    <ApprovalControl key={`${group.key}:${mode}`} mode={mode} groupKey={group.key} window={realLife && paymentNeedsSchedule(primary) ? postingWindow(primary.paymentMethod) : null} />
                     <form action={rejectTransactionGroupAction}>
                       <input type="hidden" name="groupKey" value={group.key} />
                       <Button type="submit" variant="outline" size="sm">Reject</Button>
                     </form>
                   </div>
-                </article>
+                </div></details></article>
               );
             })}
           </div>
         )}
       </Panel>
 
-      <Panel title={`Enrollment applications · ${enrollmentApplications.length}`} bodyClassName="p-0">
+      </div><div hidden={view !== "approvals" || !["all", "enrollments"].includes(filter)}><Panel title={`Enrollment applications · ${enrollmentApplications.length}`} bodyClassName="p-0">
         {enrollmentApplications.length === 0 ? (
           <div className="px-5 py-7 text-center">
             <CheckCircle2 className="mx-auto h-6 w-6 text-emerald-700" />
@@ -305,7 +343,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
         )}
       </Panel>
 
-      <Panel title={`Account and card applications · ${productApplications.length}`} bodyClassName="p-0">
+      </div><div hidden={view !== "approvals" || !["all", "products"].includes(filter)}><Panel title={`Account and card applications · ${productApplications.length}`} bodyClassName="p-0">
         {productApplications.length === 0 ? (
           <div className="px-5 py-7 text-center">
             <CheckCircle2 className="mx-auto h-6 w-6 text-emerald-700" />
@@ -360,7 +398,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
         )}
       </Panel>
 
-      <Panel title="External-account review and verification" bodyClassName="p-0">
+      </div><div hidden={view !== "approvals" || !["all", "external"].includes(filter)}><Panel title="External-account review and verification" bodyClassName="p-0">
         <div className="border-b border-amber-200 bg-amber-50 px-4 py-3 text-[11px] leading-relaxed text-amber-950">
           Verification amounts are shown to admins so they can share them with the customer through a separate trusted channel.
         </div>
@@ -408,22 +446,24 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
           </div>
         )}
       </Panel>
+      </div>
       </section>
 
-      <section id="payments" className="scroll-mt-20 space-y-4">
+      <section hidden={view !== "bulk" && !(view === "customers" && !!customerId)} id="payments" className="scroll-mt-20 space-y-4">
         <SectionHeading title="Payments" description="Record a confirmed payment to one or all customers. It still needs approval before it posts." />
       <Panel title="Send a payment to customer(s)" bodyClassName="p-5">
         <div className="mb-4 border-l-4 border-bank-red bg-gray-50 px-3 py-2.5 text-[11px] leading-relaxed text-gray-600">
-          Record a confirmed payment from an individual or organization. Choose one customer deposit account or credit card, or all approved customers’ active checking accounts; the amount applies to each recipient. Balance changes still require approval.
+          Record a confirmed payment from an individual or organization. Choose one customer deposit account or credit card, or all approved customers’ active checking accounts; the amount applies to each recipient. Direct payments post immediately when approved.
         </div>
+        {view === "bulk" && <div className="mb-4 rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">Bulk payment: {new Set(rawAccounts.filter(a => a.type === "CHECKING").map(a => a.userId)).size} eligible customer recipients. Review the recipient count and total in Approvals before posting.</div>}
         {accounts.length === 0 ? (
           <p className="text-[12px] text-gray-500">There are no active customer accounts to credit.</p>
         ) : (
           <form action={adminCreditAction} className="space-y-3">
-            <Select name="recipient" label="Recipient" defaultValue="" required>
+            <Select name="recipient" label="Recipient" defaultValue={view === "bulk" ? "ALL_CUSTOMERS" : ""} required>
               <option value="" disabled>Select a customer account</option>
-              <option value="ALL_CUSTOMERS">All approved customers · checking accounts</option>
-              {accounts.map((account) => (
+              {view === "bulk" && <option value="ALL_CUSTOMERS">All approved customers · checking accounts</option>}
+              {(view === "bulk" ? [] : accounts).map((account) => (
                 <option key={account.id} value={account.id}>
                   {account.user.firstName} {account.user.lastName} — {account.name} · {accountTypeLabel(account.type)} · {account.accountNumber.slice(-4)}
                 </option>
@@ -436,7 +476,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
             <Input name="senderName" label="Payment from · individual or organization" placeholder="Jordan Lee or Acme Foundation" autoComplete="off" required maxLength={65} />
             <Input name="sourceName" label="Source bank or institution (optional)" placeholder="Example Credit Union" autoComplete="off" maxLength={80} />
             <Input name="sourceLast4" label="Source account last four digits (optional)" inputMode="numeric" pattern="[0-9]{4}" maxLength={4} placeholder="4321" autoComplete="off" />
-            <Input name="amount" label="Amount per recipient" inputMode="decimal" placeholder="$0.00" hint="Minimum $1.00. Maximum per recipient: wire $10,000,000.00; ACH $100,000.00." required />
+            <PaymentAmount bulk={view === "bulk"} recipients={view === "bulk" ? new Set(rawAccounts.filter(a => a.type === "CHECKING").map(a => a.userId)).size : 1} />
             <Input name="activityDate" label="Date shown in account activity" type="date" defaultValue={today} hint="This calendar date is used in the customer's transaction history." required />
             <label className="flex items-start gap-2 text-[10.5px] leading-relaxed text-gray-600">
               <input type="checkbox" name="confirm" value="yes" required className="mt-0.5" />
@@ -448,7 +488,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
       </Panel>
       </section>
 
-      <section id="customers" className="scroll-mt-20 space-y-4">
+      <section hidden={view !== "customers" || !customerId} id="customers" className="scroll-mt-20 space-y-4">
         <SectionHeading title="Customers &amp; security" description="Lock access, pause generated history and reset authenticators." />
       <Panel title={`Customer access & generated history · ${customers.length}`} bodyClassName="p-0">
         {customers.length === 0 ? (
@@ -529,12 +569,12 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
       </Panel>
       </section>
 
-      <section id="activity" className="scroll-mt-20 space-y-4">
+      <section hidden={view !== "customers" || !customerId} id="activity" className="scroll-mt-20 space-y-4">
         <SectionHeading title="Account activity" description="Review and remove entries from a customer account." />
       <Panel title="Delete account activity" bodyClassName="p-0">
         <div className="border-b border-gray-100 px-4 py-3 sm:px-5">
           <p className="text-[11px] leading-relaxed text-gray-600">Remove a posted or pending entry from any customer account. Posted balances are rebuilt from what remains. Linked internal transfers and Quick Pay pairs are removed together.</p>
-          <form method="get" action="/admin" className="mt-3 flex flex-wrap items-end gap-2">
+          <form method="get" action="/admin" className="mt-3 flex flex-wrap items-end gap-2"><input type="hidden" name="view" value="customers" /><input type="hidden" name="customer" value={customerId} />
             <div className="min-w-[260px] flex-1">
               <Select name="account" label="Customer account" defaultValue={selectedAccountId} required>
                 <option value="" disabled>Select an account</option>
@@ -579,8 +619,24 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
       </Panel>
       </section>
 
+      {view === "scheduled" && <section className="space-y-4">
+        <SectionHeading title="Scheduled payments" description="Eastern Time · business days only. Balances change only after successful posting. Overdue entries are retried automatically by the worker." />
+        {!scheduledRows.length && <Panel title="All clear" bodyClassName="p-5"><p className="text-sm text-gray-500">No payments are waiting to post.</p></Panel>}
+        {scheduledRows.map(row => <Panel key={row.id} title={`${row.account.user.firstName} ${row.account.user.lastName} · ${row.account.name}`} bodyClassName="p-4">
+          <div className="flex flex-wrap justify-between gap-3 text-sm"><strong>{formatCents(row.amount, { sign: true })}</strong><span>{row.paymentMethod} · Processing</span></div>
+          <p className="mt-2 text-xs text-gray-600">{row.approvalMode === "NORMAL" ? "Normal mode" : "Real-life mode"} · Approved · Scheduled for {row.scheduledFor ? formatEastern(row.scheduledFor) : "date unavailable"}</p>
+          {row.scheduleReason && <p className="mt-1 text-xs text-gray-500">Reason: {row.scheduleReason}</p>}
+          {row.postingError && <p role="alert" className="mt-2 text-xs font-bold text-red-800">Posting delayed: {row.postingError}. The balance has not changed; automatic retry is pending.</p>}
+        </Panel>)}
+      </section>}
+      {view === "telegram" && <section className="space-y-4">
+        <SectionHeading title="Telegram & worker" description="One authorized private admin chat. Tokens, verification amounts and full account numbers are never shown in notifications." />
+        <Panel title="Connection status" bodyClassName="p-4"><p className="text-sm">{telegram.mock ? "Local simulator enabled. No real Telegram messages are sent." : telegram.ready ? "Live Telegram configuration present. Delivery status is shown below." : "Telegram is not configured. See docs/admin-workflow.md for secure setup."}</p><p className="mt-2 text-xs text-gray-500">Worker last ran: {heartbeat ? formatEastern(heartbeat.createdAt) : "not yet"}. A running worker is required for automatic posting and notification delivery.</p></Panel>
+        {!notifications.length && <p className="text-sm text-gray-500">No notifications yet. The worker collects pending requests on its next tick.</p>}
+        {notifications.map((n, i) => <Panel key={n.id} title={`${n.kind.replaceAll("-", " ")} · ${n.status}`} bodyClassName="p-4"><p className="mb-2 text-[10px] text-gray-500">{formatEastern(n.createdAt)} · Attempts: {n.attempts}{n.lastError ? ` · ${n.lastError}` : ""}</p>{telegram.mock && mockMessages[i] ? <TelegramSandbox message={mockMessages[i]} /> : <p className="text-xs">{n.text}</p>}</Panel>)}
+      </section>}
       <div className="border border-gray-200 bg-white px-4 py-3 text-[10.5px] leading-relaxed text-gray-500">
-        All balance-changing requests, including admin-entered customer payments, remain unposted until approved. Payments to multiple customers are grouped so the batch is approved or rejected together. The shared customer account cannot access this page.
+        All balance-changing requests, including admin-entered customer payments, remain unposted until approved. Direct admin payments post immediately upon approval. Normal-mode customer approvals post immediately; real-life-mode customer approvals follow their approved schedule. Switching modes never changes an existing schedule. Bulk payments are grouped for review. The shared customer account cannot access this page.
       </div>
     </div>
   );

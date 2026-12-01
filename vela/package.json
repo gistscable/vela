@@ -19,7 +19,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "db:verify:pre": "node scripts/verify-migration-state.mjs pre",
-    "db:verify:post": "node scripts/verify-migration-state.mjs post"
+    "db:verify:post": "node scripts/verify-migration-state.mjs post",
+    "build:local": "next build",
+    "local:workflow:setup": "node scripts/local-workflow-setup.mjs",
+    "local:workflow:worker": "node --env-file=.env.local scripts/workflow-worker.mjs"
   },
   "dependencies": {
     "@prisma/client": "^6.5.0",

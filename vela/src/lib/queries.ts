@@ -1,19 +1,25 @@
 import "server-only";
 import { db, type Account, type Card, type Transaction } from "@/lib/db";
 import { continueUserHistory } from "@/lib/history-continue";
+import { reservedCents } from "@/lib/payment-workflow";
 import { isCreditAccountType } from "@/lib/products";
 
 /** Read-side queries shared by account/dashboard/statement pages. */
 
 export async function getAccounts(userId: string): Promise<Account[]> {
-  return db.account.findMany({ where: { userId }, orderBy: { createdAt: "asc" } });
+  const accounts = await db.account.findMany({ where: { userId }, orderBy: { createdAt: "asc" } });
+  return Promise.all(accounts.map(async account => {
+    const reservedBalance = await reservedCents(db, account.id);
+    return { ...account, reservedBalance, availableBalance: account.balance - reservedBalance };
+  }));
 }
 
 export async function getAccountForUser(userId: string, accountId: string) {
   const account = await db.account.findFirst({ where: { id: accountId, userId } });
   if (!account) return null;
   const cards = await db.card.findMany({ where: { accountId: account.id }, orderBy: { createdAt: "asc" } });
-  return { ...account, cards };
+  const reservedBalance = await reservedCents(db, account.id);
+  return { ...account, cards, reservedBalance, availableBalance: account.balance - reservedBalance };
 }
 
 export type TransactionWithAccount = Transaction & { account: Account };
@@ -24,7 +30,7 @@ export async function getTransactions(
   const accounts = await getAccounts(userId);
   const accountIds = accounts.map((a: any) => a.id);
   if (accountIds.length === 0) return [];
-  const where: any = { accountId: opts.accountId && opts.accountId !== "ALL" ? opts.accountId : { in: accountIds } };
+  const where: any = { accountId: opts.accountId && opts.accountId !== "ALL" ? { in: accountIds.filter(id => id === opts.accountId) } : { in: accountIds } };
   if (opts.category && opts.category !== "ALL") where.category = opts.category;
   if (opts.type === "CREDIT") where.amount = { gt: 0 };
   if (opts.type === "DEBIT") where.amount = { lt: 0 };

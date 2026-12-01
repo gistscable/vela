@@ -26,6 +26,7 @@ export function useDisposableDatabase() {
     .all() as { sql: string }[];
   for (const { sql } of statements) target.exec(sql);
   source.close();
+  require("../../scripts/workflow-schema.mjs").applyWorkflowSchema(target);
 
   process.env.DATABASE_URL = `file:./${name}`;
   process.env.DATABASE_PROVIDER = "sqlite";

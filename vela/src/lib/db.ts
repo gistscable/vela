@@ -13,6 +13,7 @@ import "server-only";
  * available, swap this file for `new PrismaClient()` — call sites are
  * Prisma-shaped on purpose.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -70,6 +71,8 @@ export type Database = {
   billPayment: Delegate<BillPayment>; linkedBank: Delegate<LinkedBank>;
   externalAccount: Delegate<ExternalAccount>; fundingIntent: Delegate<FundingIntent>;
   moneyRequest: Delegate<MoneyRequest>; productApplication: Delegate<ProductApplication>;
+  adminNotification: Delegate<AdminNotification>;
+  telegramAction: Delegate<TelegramAction>;
   processorEvent: Delegate<{ id: string; provider: string; type: string; createdAt: Date }>;
   $transaction: <T>(fn: (tx: Database) => Promise<T>) => Promise<T>;
   $disconnect: () => Promise<void>;
@@ -78,13 +81,17 @@ export type Database = {
 export type Account = {
   id: string; userId: string; type: string; name: string; accountNumber: string;
   routingNumber: string; balance: number; status: string; apy: number | null; createdAt: Date;
+  availableBalance?: number; reservedBalance?: number;
   user: User; cards: Card[];
 };
+export type AdminNotification = { id: string; kind: string; target: string; text: string; status: string; attempts: number; nextAttemptAt: Date; sentAt: Date | null; lastError: string | null; createdAt: Date };
+export type TelegramAction = { id: string; kind: string; target: string; action: string; payload: string; expiresAt: Date; usedAt: Date | null; createdAt: Date };
 export type Transaction = {
   id: string; accountId: string; amount: number; type: string; category: string;
   description: string; counterparty: string | null; paymentMethod: string | null;
   status: string; reference: string | null; balanceAfter: number | null;
   reviewedById: string | null; reviewedAt: Date | null; createdAt: Date;
+  scheduledFor?: Date | null; approvalMode?: string | null; scheduleReason?: string | null; postingError?: string | null; postedAt?: Date | null;
   account: Account;
 };
 
@@ -100,17 +107,21 @@ const DB_PATH = process.env.DATABASE_URL?.startsWith("file:")
 const nodeRequire = createRequire(import.meta.url);
 let sqlite: any;
 function getSqlite(): any {
-  if (!sqlite) sqlite = new (nodeRequire("node:sqlite").DatabaseSync)(DB_PATH);
+  if (!sqlite) {
+    sqlite = new (nodeRequire("node:sqlite").DatabaseSync)(DB_PATH);
+    sqlite.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+  }
   return sqlite;
 }
 
 const DATE_FIELDS = new Set([
   "createdAt", "updatedAt", "scheduledFor", "reviewedAt", "verifiedAt", "paidAt",
   "enrollmentReviewedAt", "mfaPendingExpiresAt", "mfaLockedUntil", "microdepositExpiresAt",
-  "historyPausedAt", "lockedAt",
+  "historyPausedAt", "lockedAt", "postedAt", "expiresAt", "usedAt", "sentAt", "nextAttemptAt",
 ]);
 const BOOL_FIELDS = new Set(["mfaEnabled", "historyPaused", "accessLocked"]);
 const MODELS: Record<string, string> = {
+  adminNotification: "AdminNotification", telegramAction: "TelegramAction",
   user: "User", account: "Account", transaction: "Transaction", card: "Card",
   payee: "Payee", billPayee: "BillPayee", billPayment: "BillPayment",
   linkedBank: "LinkedBank", externalAccount: "ExternalAccount",
@@ -308,6 +319,8 @@ function findOneRaw(table: string, where: any): any | null {
 }
 
 const DEFAULTS: Record<string, Record<string, unknown>> = {
+  AdminNotification: { status: "PENDING", attempts: 0, nextAttemptAt: new Date() },
+  TelegramAction: { payload: "{}" },
   User: { role: "CUSTOMER", enrollmentStatus: "APPROVED", mfaEnabled: 0, mfaFailedAttempts: 0, historyPaused: 0, accessLocked: 0 },
   Account: { status: "ACTIVE", balance: 0 },
   Transaction: { status: "COMPLETED" },
@@ -369,11 +382,14 @@ function makeModel(table: string) {
       const rows = findManyRaw(table, { ...args, take: args.take ?? 1 });
       return rows[0] ?? null;
     },
-    findUnique: async (args: any = {}) => findOneRaw(table, args.where),
+    findUnique: async (args: any = {}) => {
+      const row = findOneRaw(table, args.where);
+      return row ? applySelectInclude(table, row, args) : null;
+    },
     findUniqueOrThrow: async (args: any = {}) => {
       const row = findOneRaw(table, args.where);
       if (!row) throw new Error(`${table} not found`);
-      return row;
+      return applySelectInclude(table, row, args);
     },
     count: async (args: any = {}) => {
       const params: unknown[] = [];
@@ -410,8 +426,16 @@ function makeModel(table: string) {
 }
 
 const client: any = {};
-for (const [prop, table] of Object.entries(MODELS)) client[prop] = makeModel(table);
-client.$transaction = async (fn: (tx: any) => Promise<unknown>) => {
+const transactionContext = new AsyncLocalStorage<boolean>();
+let transactionTail: Promise<unknown> = Promise.resolve();
+for (const [prop, table] of Object.entries(MODELS)) {
+  client[prop] = Object.fromEntries(Object.entries(makeModel(table)).map(([name, operation]) => [name, async (...args: any[]) => {
+    if (!transactionContext.getStore()) await transactionTail;
+    return (operation as (...values: any[]) => unknown)(...args);
+  }]));
+}
+client.$transaction = (fn: (tx: any) => Promise<unknown>) => {
+  const result = transactionTail.then(() => transactionContext.run(true, async () => {
   getSqlite().exec("BEGIN IMMEDIATE");
   try {
     const result = await fn(client);
@@ -421,6 +445,9 @@ client.$transaction = async (fn: (tx: any) => Promise<unknown>) => {
     getSqlite().exec("ROLLBACK");
     throw e;
   }
+  }));
+  transactionTail = result.catch(() => undefined);
+  return result;
 };
 client.$disconnect = async () => undefined;
 

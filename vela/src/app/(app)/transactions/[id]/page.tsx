@@ -1,3 +1,4 @@
+import { formatEastern } from "@/lib/business-calendar";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
@@ -55,7 +56,8 @@ export default async function TransactionReceiptPage({ params }: { params: Promi
   );
   const method = paymentMethodLabel(transaction.paymentMethod) ?? TYPE_LABELS[transaction.type] ?? "Account activity";
   const displayStatus =
-    transaction.status === "PENDING_APPROVAL" || transaction.status === "PROCESSING_APPROVAL" ? "Processing" :
+    transaction.status === "PENDING_APPROVAL" ? "Pending" :
+      transaction.status === "PROCESSING" || transaction.status === "PROCESSING_APPROVAL" ? "Processing" :
       transaction.status === "REJECTED" ? "Not completed" :
         transaction.status === "PENDING" ? "Pending" :
           transaction.status === "FAILED" ? "Failed" : "Posted to account";
@@ -84,7 +86,7 @@ export default async function TransactionReceiptPage({ params }: { params: Promi
           <p className="mt-2 text-[32px] font-bold tabular-nums text-bank-navy">{formatCents(transaction.amount, { sign: true })}</p>
           <span className={`mt-3 inline-flex border px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide ${
             transaction.status === "FAILED" || transaction.status === "REJECTED" ? "border-red-300 bg-red-50 text-red-800" :
-              transaction.status === "PENDING" || transaction.status === "PENDING_APPROVAL" || transaction.status === "PROCESSING_APPROVAL" ? "border-amber-300 bg-amber-50 text-amber-900" :
+              transaction.status === "PROCESSING" || transaction.status === "PENDING" || transaction.status === "PENDING_APPROVAL" || transaction.status === "PROCESSING_APPROVAL" ? "border-amber-300 bg-amber-50 text-amber-900" :
                 "border-gray-300 bg-gray-50 text-gray-700"
           }`}>
             {displayStatus}
@@ -104,6 +106,8 @@ export default async function TransactionReceiptPage({ params }: { params: Promi
               {billPayment.memo && <Detail label="Memo">{billPayment.memo}</Detail>}
             </>
           )}
+          {transaction.status === "PROCESSING" && transaction.scheduledFor && <Detail label={transaction.postingError ? "Posting delayed" : "Expected to post"}>{transaction.postingError ? "Processing; automatic retry pending." : formatEastern(transaction.scheduledFor)}</Detail>}
+          {transaction.status === "COMPLETED" && transaction.postedAt && <Detail label="Posted on">{formatEastern(transaction.postedAt)}</Detail>}
           <Detail label="Status">{displayStatus}</Detail>
           <Detail label="Reference">{transaction.reference ?? transaction.id}</Detail>
         </dl>

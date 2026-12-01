@@ -329,7 +329,7 @@ function WithdrawForm({
             <ReviewLine label="To" value={`${destination ? safeExternalNickname(destination.nickname, destination.accountType) : "External account"} · ${destination ? safeInstitutionName(destination.institutionName) : ""} · •••• ${destination ? lastFourDigits(destination.accountMask) : "----"}`} />
             <ReviewLine label="Method" value={review.paymentMethod === "WIRE" ? "Wire transfer" : "ACH transfer"} />
             <ReviewLine label="Amount" value={formatCents(parseCents(review.amount) ?? 0)} strong />
-            <ReviewLine label="Status" value="Processing" />
+            <ReviewLine label="Status" value="Pending" />
           </ReviewSummary>
           <input type="hidden" name="accountId" value={review.accountId} />
           <input type="hidden" name="externalAccountId" value={review.externalAccountId} />
@@ -413,7 +413,7 @@ function TransferForm({
             <ReviewLine label="To" value={to?.name ?? "Account"} />
             <ReviewLine label="Amount" value={formatCents(parseCents(review.amount) ?? 0)} strong />
             <ReviewLine label="Memo" value={review.memo} />
-            <ReviewLine label="Status" value="Processing; balances update when complete" />
+            <ReviewLine label="Status" value="Pending; balances update only when posted" />
           </ReviewSummary>
           <input type="hidden" name="fromId" value={review.fromId} />
           <input type="hidden" name="toId" value={review.toId} />
@@ -491,7 +491,7 @@ function SendForm({
             <ReviewLine label="Recipient" value={review.recipientEmail} />
             <ReviewLine label="Amount" value={formatCents(parseCents(review.amount) ?? 0)} strong />
             <ReviewLine label="Memo" value={review.memo} />
-            <ReviewLine label="Status" value="Processing" />
+            <ReviewLine label="Status" value="Pending" />
           </ReviewSummary>
           <input type="hidden" name="fromId" value={review.fromId} />
           <input type="hidden" name="recipientEmail" value={review.recipientEmail} />

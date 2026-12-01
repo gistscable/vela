@@ -145,6 +145,7 @@ describe("admin customer payments", () => {
 
     const batch = await run(() => adminActions.adminCreditAction(form({
       recipient: "ALL_CUSTOMERS",
+      bulkConfirm: "yes",
       paymentMethod: "ACH",
       senderName: "Acme Community Foundation",
       sourceName: "",
@@ -167,7 +168,7 @@ describe("admin customer payments", () => {
     expect((await db.account.findUnique({ where: { id: firstChecking.id } }))?.balance).toBe(0);
 
     const reference = batchRows[0].reference!;
-    const approved = await run(() => adminActions.approveTransactionGroupAction(form({ groupKey: `ref:${reference}` })));
+    const approved = await run(() => adminActions.approveTransactionGroupAction(form({ approvalMode: "NORMAL", groupKey: `ref:${reference}` })));
     expect(approved.redirectedTo).toBe("/admin?notice=approved");
     expect((await db.transaction.findMany({ where: { reference } })).every((row) => row.status === "COMPLETED")).toBe(true);
     expect((await db.account.findUnique({ where: { id: firstChecking.id } }))?.balance).toBe(5_000);
@@ -204,7 +205,7 @@ describe("admin customer payments", () => {
     if (accepted) {
       expect(payments[0]).toMatchObject({ amount: cents, paymentMethod, status: "PENDING_APPROVAL" });
       const approved = await run(() => adminActions.approveTransactionGroupAction(form({
-        groupKey: `ref:${payments[0].reference}`,
+        approvalMode: "NORMAL", groupKey: `ref:${payments[0].reference}`,
       })));
       expect(approved.redirectedTo).toBe("/admin?notice=approved");
       expect((await db.account.findUniqueOrThrow({ where: { id: checking.id } })).balance).toBe(cents);

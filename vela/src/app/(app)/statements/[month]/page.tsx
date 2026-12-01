@@ -12,7 +12,8 @@ import type { Metadata } from "next";
 export const metadata: Metadata = { title: "Statement — FMB" };
 
 function statementStatusLabel(status: string) {
-  if (status === "PENDING_APPROVAL" || status === "PROCESSING_APPROVAL") return "Processing · not posted";
+  if (status === "PENDING_APPROVAL") return "Pending · not posted";
+  if (status === "PROCESSING" || status === "PROCESSING_APPROVAL") return "Processing · not posted";
   if (status === "REJECTED") return "Not completed · not posted";
   if (status === "FAILED") return "Failed · not posted";
   return "Pending · not posted";

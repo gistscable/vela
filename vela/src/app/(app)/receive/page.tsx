@@ -25,7 +25,7 @@ const notices: Record<string, { title: string; body: string; tone: "success" | "
 };
 
 function requestStatusLabel(status: string) {
-  return status === "PENDING_APPROVAL" || status === "PROCESSING_APPROVAL" ? "Processing" : status.toLowerCase().replaceAll("_", " ");
+  return status === "PENDING_APPROVAL" ? "Pending" : status === "PROCESSING" || status === "PROCESSING_APPROVAL" ? "Processing" : status.toLowerCase().replaceAll("_", " ");
 }
 
 export default async function ReceivePage({ searchParams }: { searchParams: Promise<{ notice?: string }> }) {
