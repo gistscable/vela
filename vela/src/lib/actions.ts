@@ -4,6 +4,7 @@ import bcrypt from "bcryptjs";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
+import { availableBalance } from "@/lib/payment-workflow";
 import { clearAuthCookies, getMfaChallenge, getSessionUserId, requireUser, setMfaChallengeCookie, setSessionCookie } from "@/lib/auth";
 import { decryptSensitive, encryptSensitive } from "@/lib/sensitive";
 import { generateTotpSecret, verifyTotp } from "@/lib/totp";
@@ -227,7 +228,8 @@ export async function withdrawAction(_prev: ActionState, fd: FormData): Promise<
   if (!account) return { error: "Choose one of your accounts." };
   if (!destination) return { error: "Choose a verified external destination." };
   if (!amount || amount <= 0) return { error: "Enter an amount greater than $0." };
-  if (account.balance < amount) return { error: "Insufficient funds for this transfer." };
+  if (await availableBalance(account.id) < amount) return { error: "Insufficient funds for this transfer." };
+  if (!["ACH", "WIRE"].includes(str(fd, "paymentMethod") || "ACH")) return { error: "Choose ACH or wire." };
   await db.transaction.create({
     data: { accountId: account.id, amount: -amount, type: "WITHDRAWAL", category: "TRANSFER", description: "External transfer", counterparty: `${destination.institutionName} · •••• ${lastFourDigits(destination.accountMask)}`, paymentMethod: str(fd, "paymentMethod") || "ACH", status: "PENDING_APPROVAL", reference: ref("ext") },
   });
@@ -255,7 +257,7 @@ export async function transferAction(_prev: ActionState, fd: FormData): Promise<
   const amount = parseCents(str(fd, "amount"));
   if (!from || !to || from.id === to.id) return { error: "Choose two different accounts." };
   if (!amount || amount <= 0) return { error: "Enter an amount greater than $0." };
-  if (from.balance < amount) return { error: "Insufficient funds for this transfer." };
+  if (await availableBalance(from.id) < amount) return { error: "Insufficient funds for this transfer." };
   const reference = ref("trf");
   await db.transaction.create({ data: { accountId: from.id, amount: -amount, type: "TRANSFER_OUT", category: "TRANSFER", description: `Transfer to ${to.name}`, counterparty: `To ${to.name}`, paymentMethod: "INTERNAL", status: "PENDING_APPROVAL", reference } });
   await db.transaction.create({ data: { accountId: to.id, amount, type: "TRANSFER_IN", category: "TRANSFER", description: `Transfer from ${from.name}`, counterparty: `From ${from.name}`, paymentMethod: "INTERNAL", status: "PENDING_APPROVAL", reference } });
@@ -270,7 +272,7 @@ export async function sendMoneyAction(_prev: ActionState, fd: FormData): Promise
   const amount = parseCents(str(fd, "amount"));
   if (!from) return { error: "Choose one of your accounts." };
   if (!amount || amount <= 0) return { error: "Enter an amount greater than $0." };
-  if (from.balance < amount) return { error: "Insufficient funds for this payment." };
+  if (await availableBalance(from.id) < amount) return { error: "Insufficient funds for this payment." };
   const recipient = recipientEmail ? await db.user.findUnique({ where: { email: recipientEmail } }) : null;
   if (!recipient || recipient.id === user.id) return { error: "Enter another FMB member's email." };
   const recipientAccount = await db.account.findFirst({ where: { userId: recipient.id, type: "CHECKING", status: "ACTIVE" }, orderBy: { createdAt: "asc" } });
@@ -303,7 +305,7 @@ export async function payMoneyRequestAction(fd: FormData): Promise<void> {
   const request = await db.moneyRequest.findFirst({ where: { id: str(fd, "requestId"), recipientId: user.id, status: "OPEN" } });
   if (!request) redirect("/receive");
   const from = await ownAccount(user.id, str(fd, "accountId"));
-  if (!from || from.balance < request.amount) redirect("/receive");
+  if (!from || await availableBalance(from.id) < request.amount) redirect("/receive");
   await db.transaction.create({ data: { accountId: from.id, amount: -request.amount, type: "TRANSFER_OUT", category: "TRANSFER", description: "Money request payment", counterparty: request.recipientEmail, paymentMethod: "QUICK_PAY", status: "PENDING_APPROVAL", reference: request.reference } });
   await db.transaction.create({ data: { accountId: request.accountId, amount: request.amount, type: "TRANSFER_IN", category: "TRANSFER", description: "Money request payment", counterparty: user.email, paymentMethod: "QUICK_PAY", status: "PENDING_APPROVAL", reference: request.reference } });
   await db.moneyRequest.update({ where: { id: request.id }, data: { status: "PENDING_APPROVAL" } });
@@ -352,7 +354,7 @@ export async function billPayAction(_prev: ActionState, fd: FormData): Promise<A
   if (!payee) return { error: "Choose a saved biller." };
   if (!account) return { error: "Choose one of your accounts." };
   if (!amount || amount <= 0) return { error: "Enter an amount greater than $0." };
-  if (account.balance < amount) return { error: "Insufficient funds for this payment." };
+  if (await availableBalance(account.id) < amount) return { error: "Insufficient funds for this payment." };
   const confirmationNumber = ref("bp").toUpperCase();
   await db.billPayment.create({
     data: {

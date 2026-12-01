@@ -31,7 +31,9 @@ type PaymentReview = {
 };
 
 function billPaymentStatusLabel(status: string) {
-  if (status === "PENDING_APPROVAL" || status === "PROCESSING_APPROVAL") return "Processing";
+  if (status === "PENDING_APPROVAL") return "Pending";
+  if (status === "PROCESSING" || status === "PROCESSING_APPROVAL") return "Processing";
+  if (status === "COMPLETED") return "Posted";
   if (status === "SCHEDULED") return "Scheduled";
   if (status === "CANCELED" || status === "CANCELLED") return "Canceled";
   if (status === "FAILED") return "Failed";

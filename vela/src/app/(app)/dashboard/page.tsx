@@ -89,7 +89,7 @@ export default async function DashboardPage({
                   <span className="block text-[14px] font-medium leading-tight text-gray-900">{account.name} · {account.accountNumber.slice(-4)}</span>
                   <span className="mt-1 block text-[10.5px] text-gray-500">{account.apy ? `${account.apy}% APY · ` : ""}{accountTypeLabel(account.type)} · Available balance</span>
                 </span>
-                <span className="shrink-0 text-right text-[15px] font-medium tabular-nums text-gray-900">{formatCents(account.balance)}</span>
+                <span className="shrink-0 text-right text-[15px] font-medium tabular-nums text-gray-900">{formatCents(account.availableBalance ?? account.balance)}</span>
                 <ChevronRight className="h-5 w-5 shrink-0 text-gray-400" />
               </Link>
             ))}
@@ -248,7 +248,7 @@ export default async function DashboardPage({
                       </td>
                       <td className="px-5 py-4 text-right">
                         <span className="block text-[15px] font-bold tabular-nums text-gray-900">
-                          {formatCents(a.balance)}
+                          {formatCents(a.availableBalance ?? a.balance)}
                         </span>
                         <span className="mt-0.5 block text-[10.5px] text-gray-500">Available balance</span>
                       </td>

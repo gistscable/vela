@@ -2,16 +2,18 @@ import Link from "next/link";
 import { Clock3, FileText } from "lucide-react";
 import { formatCents, formatDateTime } from "@/lib/money";
 import { isAdminCreditReference, paymentMethodLabel, safeCounterparty, safeTransactionDescription } from "@/lib/external-account-display";
+import { formatEastern } from "@/lib/business-calendar";
 import type { Transaction } from "@/lib/db";
 
 /** Plain, ledger-style row: merchant/date on the left, signed amount on the right. */
 export function TransactionRow({ tx, dense = false }: { tx: Transaction; dense?: boolean }) {
   const credit = tx.amount > 0;
   const statusLabel: string | null =
-    tx.status === "PENDING_APPROVAL" || tx.status === "PROCESSING_APPROVAL" ? "Processing" :
+    tx.status === "PENDING_APPROVAL" ? "Pending" :
+      tx.status === "PROCESSING" || tx.status === "PROCESSING_APPROVAL" ? "Processing" :
       tx.status === "REJECTED" ? "Not completed" :
         tx.status === "PENDING" ? "Pending" :
-          tx.status === "FAILED" ? "Failed" : null;
+          tx.status === "FAILED" ? "Failed" : tx.status === "COMPLETED" ? "Posted" : null;
   const description = safeTransactionDescription(tx.description);
   const method = paymentMethodLabel(tx.paymentMethod);
   const rawCounterparty = safeCounterparty(tx.counterparty);
@@ -35,6 +37,7 @@ export function TransactionRow({ tx, dense = false }: { tx: Transaction; dense?:
           {counterparty ? `${counterparty} · ` : ""}{formatDateTime(tx.createdAt)}
           {statusLabel && <span className={`ml-1.5 font-semibold ${tx.status === "FAILED" || tx.status === "REJECTED" ? "text-bank-red" : tx.status === "PENDING_APPROVAL" || tx.status === "PROCESSING_APPROVAL" ? "text-amber-800" : "text-gray-600"}`}>· {statusLabel}</span>}
         </p>
+        {tx.status === "PROCESSING" && tx.scheduledFor && <p className="mt-1 text-[10.5px] text-gray-500">{(tx.postingError || new Date(tx.scheduledFor) < new Date()) ? "Processing is delayed. Posting will be retried." : `Expected to post ${formatEastern(tx.scheduledFor)}.`}</p>}
       </div>
       <div className="shrink-0 text-right">
         <p className={`whitespace-nowrap text-[13px] font-medium tabular-nums ${credit ? "text-bank-blueDark" : "text-gray-900"}`}>
@@ -100,11 +103,11 @@ export function PageHeader({
 
 export function Toast({ kind }: { kind?: string }) {
   const messages: Record<string, string> = {
-    deposit: "Your deposit request is processing. Your balance will update when it is complete.",
-    "mobile-deposit": "Your mobile deposit request is processing. No check image was retained.",
-    withdraw: "Your external transfer request is processing.",
-    transfer: "Your internal transfer request is processing. Balances will update when it is complete.",
-    send: "Your Quick Pay request is processing.",
+    deposit: "Your deposit request is pending. Your balance will update when it is complete.",
+    "mobile-deposit": "Your mobile deposit request is pending. No check image was retained.",
+    withdraw: "Your external transfer request is pending.",
+    transfer: "Your internal transfer request is pending. Balances will update when it is complete.",
+    send: "Your Quick Pay request is pending.",
   };
   if (!kind || !messages[kind]) return null;
   return (

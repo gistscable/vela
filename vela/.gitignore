@@ -4,3 +4,6 @@ node_modules/
 .env*.local
 prisma/unit-*.db*
 prisma/e2e.db*
+
+prisma/local-preview.db*
+.local-workflow/

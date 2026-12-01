@@ -46,6 +46,10 @@ The sample users predate Username / User IDs, so they sign in with their email (
 | Validation | zod |
 | E2E | Playwright (`e2e/test.mjs`) |
 
+## Local admin workflow testing
+
+See [the admin workflow guide](docs/admin-workflow.md) for the isolated local preview, searchable customer workspace, scheduled customer payments, immediate-on-approval admin credits, Telegram simulator, worker, and testing checklist. This workflow is not deployed automatically and requires its new database migration plus a managed scheduler before any future hosted release.
+
 ## Local setup
 
 ```bash

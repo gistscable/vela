@@ -79,7 +79,7 @@ export default async function AccountDetailPage({
             </span>
             <div>
               <p className="text-[11px] uppercase tracking-wide text-white/70">{account.type === "CREDIT" ? "Current balance" : "Available balance"}</p>
-              <p className="text-[26px] font-bold leading-tight">{formatCents(account.type === "CREDIT" ? Math.abs(account.balance) : account.balance)}</p>
+              <p className="text-[26px] font-bold leading-tight">{formatCents(account.type === "CREDIT" ? Math.abs(account.balance) : (account.availableBalance ?? account.balance))}</p>
             </div>
           </div>
         </div>

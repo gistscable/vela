@@ -29,6 +29,18 @@ describe("admin-entered credit activity display", () => {
     expect(screen.getByText(senderName)).toBeInTheDocument();
     expect(screen.queryByText(`Payment from ${senderName}`)).toBeNull();
     expect(screen.queryByText("Lakeview Credit Union · •••• 3141")).toBeNull();
-    expect(screen.getByText(/Processing/)).toBeInTheDocument();
+    expect(screen.getByText(/Pending/)).toBeInTheDocument();
   });
+});
+
+it("shows processing and the expected posting time without changing the amount", () => {
+  render(<TransactionRow tx={{ ...baseTransaction("Test Sender"), status: "PROCESSING", scheduledFor: new Date("2030-11-25T22:00:00Z") }} />);
+  expect(screen.getByText(/Processing/)).toBeInTheDocument();
+  expect(screen.getByText(/Expected to post/)).toHaveTextContent("Nov 25");
+  expect(screen.getByText("+$125.00")).toBeInTheDocument();
+});
+it("does not promise an expired date after a posting failure", () => {
+  render(<TransactionRow tx={{ ...baseTransaction("Test Sender"), status: "PROCESSING", scheduledFor: new Date("2030-11-25T22:00:00Z"), postingError: "account" }} />);
+  expect(screen.getByText(/Posting will be retried/)).toBeInTheDocument();
+  expect(screen.queryByText(/Expected to post/)).toBeNull();
 });

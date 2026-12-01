@@ -12,8 +12,11 @@ import { isUsernameTaken, USERNAME_UNAVAILABLE_MESSAGE } from "@/lib/identity";
 import { parseCents } from "@/lib/money";
 import { validateUsername } from "@/lib/username";
 import { ensureUserHistory } from "@/lib/history";
-import { applyProductHistory } from "@/lib/product-history";
-import { allocateAccountNumber, allocateCardLast4, isCheckingLikeType, productByCode, ROUTING_NUMBER } from "@/lib/products";
+import { getAdminMode } from "@/lib/admin-mode-preference";
+import { isAdminMode } from "@/lib/admin-mode";
+import { approvePayment, rejectPayment } from "@/lib/payment-workflow";
+import { reviewEnrollment, reviewProductApplication } from "@/lib/review-service";
+import { ROUTING_NUMBER } from "@/lib/products";
 
 function randomRef(prefix: string) {
   return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
@@ -32,130 +35,29 @@ function refreshApprovalViews() {
 
 export async function approveTransactionGroupAction(formData: FormData) {
   const admin = await requireAdmin();
-  const groupKey = String(formData.get("groupKey") ?? "").trim();
-  const reference = groupKey.startsWith("ref:") ? groupKey.slice(4) : null;
-  const transactionId = groupKey.startsWith("id:") ? groupKey.slice(3) : null;
-  if (!reference && !transactionId) redirect("/admin?notice=unavailable");
-  const pendingWhere = reference ? { reference, status: "PENDING_APPROVAL" } : { id: transactionId!, status: "PENDING_APPROVAL" };
-
-  const pendingRows = await db.transaction.findMany({
-    where: pendingWhere,
-    select: { id: true, accountId: true, amount: true },
-  });
-  if (pendingRows.length === 0) redirect("/admin?notice=unavailable");
-
+  const currentMode = await getAdminMode(admin.id);
+  const submittedMode = formData.get("approvalMode");
+  // A mode snapshot is required: stale tabs/forms must never silently change approval semantics.
+  if (!isAdminMode(submittedMode) || submittedMode !== currentMode) redirect("/admin?notice=mode-changed");
+  let notice = "error";
   try {
-    await db.$transaction(async (tx) => {
-      const accountOwners = await tx.account.findMany({
-        where: { id: { in: [...new Set(pendingRows.map((row) => row.accountId))] } },
-        select: { user: { select: { enrollmentStatus: true } } },
-      });
-      if (accountOwners.some((account) => account.user.enrollmentStatus !== "APPROVED")) {
-        throw new Error("ENROLLMENT_PENDING");
-      }
-      const claimed = await tx.transaction.updateMany({
-        where: pendingWhere,
-        data: { status: "PROCESSING_APPROVAL" },
-      });
-      if (claimed.count !== pendingRows.length) throw new Error("ALREADY_REVIEWED");
-
-      const deltas = new Map<string, number>();
-      const rowsByAccount = new Map<string, typeof pendingRows>();
-      for (const row of pendingRows) {
-        deltas.set(row.accountId, (deltas.get(row.accountId) ?? 0) + row.amount);
-        const forAccount = rowsByAccount.get(row.accountId) ?? [];
-        forAccount.push(row);
-        rowsByAccount.set(row.accountId, forAccount);
-      }
-
-      const now = new Date();
-      for (const [accountId, delta] of deltas) {
-        let changed = { count: 1 };
-        if (delta < 0) {
-          changed = await tx.account.updateMany({
-            where: { id: accountId, status: "ACTIVE", balance: { gte: Math.abs(delta) } },
-            data: { balance: { decrement: Math.abs(delta) } },
-          });
-        } else if (delta > 0) {
-          changed = await tx.account.updateMany({
-            where: { id: accountId, status: "ACTIVE" },
-            data: { balance: { increment: delta } },
-          });
-        }
-        if (changed.count !== 1) {
-          if (delta < 0) throw new Error("INSUFFICIENT_FUNDS");
-          throw new Error("ACCOUNT_UNAVAILABLE");
-        }
-
-        const account = await tx.account.findUniqueOrThrow({ where: { id: accountId } });
-        for (const row of rowsByAccount.get(accountId) ?? []) {
-          await tx.transaction.update({
-            where: { id: row.id },
-            data: {
-              status: "COMPLETED",
-              reviewedById: admin.id,
-              reviewedAt: now,
-              balanceAfter: account.balance,
-            },
-          });
-        }
-      }
-
-      if (reference) {
-        await tx.billPayment.updateMany({
-          where: { confirmationNumber: reference, status: "PENDING_APPROVAL" },
-          data: { status: "SCHEDULED" },
-        });
-        await tx.moneyRequest.updateMany({
-          where: { reference, status: "PENDING_APPROVAL" },
-          data: { status: "PAID", paidAt: now },
-        });
-      }
-    });
+    const result = await approvePayment(admin.id, String(formData.get("groupKey") || ""), String(formData.get("postingDate") || ""), String(formData.get("scheduleReason") || ""), new Date(), submittedMode);
+    notice = result.status;
   } catch (error) {
-    if (error instanceof Error && error.message === "ENROLLMENT_PENDING") redirect("/admin?notice=enrollment-pending");
-    if (error instanceof Error && error.message === "INSUFFICIENT_FUNDS") redirect("/admin?notice=insufficient");
-    if (error instanceof Error && error.message === "ACCOUNT_UNAVAILABLE") redirect("/admin?notice=account");
-    if (error instanceof Error && error.message === "ALREADY_REVIEWED") redirect("/admin?notice=unavailable");
-    console.error("Admin transaction approval failed", error);
-    redirect("/admin?notice=error");
+    const code = (error as Error).message;
+    notice = code.startsWith("schedule:") ? "schedule-error" : ["unavailable", "insufficient", "account", "enrollment-pending", "balance-capacity"].includes(code) ? code : "error";
   }
-
   refreshApprovalViews();
-  redirect("/admin?notice=approved");
+  redirect(`/admin?notice=${notice}`);
 }
 
 export async function rejectTransactionGroupAction(formData: FormData) {
   const admin = await requireAdmin();
-  const groupKey = String(formData.get("groupKey") ?? "").trim();
-  const reference = groupKey.startsWith("ref:") ? groupKey.slice(4) : null;
-  const transactionId = groupKey.startsWith("id:") ? groupKey.slice(3) : null;
-  if (!reference && !transactionId) redirect("/admin?notice=unavailable");
-  const pendingWhere = reference ? { reference, status: "PENDING_APPROVAL" } : { id: transactionId!, status: "PENDING_APPROVAL" };
-  const now = new Date();
-
-  const rejected = await db.$transaction(async (tx) => {
-    const result = await tx.transaction.updateMany({
-      where: pendingWhere,
-      data: { status: "REJECTED", reviewedById: admin.id, reviewedAt: now },
-    });
-    if (result.count === 0) return 0;
-    if (reference) {
-      await tx.billPayment.updateMany({
-        where: { confirmationNumber: reference, status: "PENDING_APPROVAL" },
-        data: { status: "CANCELED" },
-      });
-      await tx.moneyRequest.updateMany({
-        where: { reference, status: "PENDING_APPROVAL" },
-        data: { status: "DECLINED" },
-      });
-    }
-    return result.count;
-  });
-
-  if (rejected === 0) redirect("/admin?notice=unavailable");
+  let notice = "rejected";
+  try { await rejectPayment(admin.id, String(formData.get("groupKey") || "")); }
+  catch { notice = "unavailable"; }
   refreshApprovalViews();
-  redirect("/admin?notice=rejected");
+  redirect(`/admin?notice=${notice}`);
 }
 
 export async function reviewExternalAccountAction(formData: FormData) {
@@ -204,57 +106,9 @@ export async function reviewExternalAccountAction(formData: FormData) {
 
 export async function reviewEnrollmentAction(formData: FormData) {
   const admin = await requireAdmin();
-  const userId = String(formData.get("userId") ?? "").trim();
-  const decision = String(formData.get("decision") ?? "");
-  const historyChoice = String(formData.get("historyChoice") ?? "");
-  if (!userId || !["approve", "reject"].includes(decision)) redirect("/admin?notice=enrollment-unavailable");
-  if (decision === "approve" && !["include", "none"].includes(historyChoice)) {
-    redirect("/admin?notice=enrollment-history-choice");
-  }
-
-  const where = { id: userId, role: "CUSTOMER", enrollmentStatus: "PENDING_APPROVAL" };
-  const now = new Date();
-  if (decision === "approve") {
-    const result = await db.user.updateMany({
-      where,
-      data: { enrollmentStatus: "APPROVED", enrollmentReviewedById: admin.id, enrollmentReviewedAt: now },
-    });
-    if (result.count !== 1) redirect("/admin?notice=enrollment-unavailable");
-    let historyProvisioningFailed = false;
-    if (historyChoice === "include") {
-      // The admin can opt this enrollment into the standard Jan 2023 -> Oct 2026
-      // activity. ensureUserHistory is a no-op once a user has completed activity,
-      // so existing customer transactions are never overwritten.
-      try {
-        await ensureUserHistory(db, userId);
-      } catch (error) {
-        historyProvisioningFailed = true;
-        console.error("Failed to provision account history for approved user", userId, error);
-      }
-    }
-    refreshApprovalViews();
-    if (historyProvisioningFailed) redirect("/admin?notice=enrollment-history-error");
-    redirect(historyChoice === "include" ? "/admin?notice=enrollment-approved-history" : "/admin?notice=enrollment-approved");
-  }
-
-  const rejected = await db.$transaction(async (tx) => {
-    const result = await tx.user.updateMany({
-      where,
-      data: { enrollmentStatus: "REJECTED", enrollmentReviewedById: admin.id, enrollmentReviewedAt: now },
-    });
-    if (result.count !== 1) return 0;
-    const accounts = await tx.account.findMany({ where: { userId }, select: { id: true } });
-    if (accounts.length > 0) {
-      await tx.transaction.updateMany({
-        where: { accountId: { in: accounts.map((account) => account.id) }, status: "PENDING_APPROVAL" },
-        data: { status: "REJECTED", reviewedById: admin.id, reviewedAt: now },
-      });
-    }
-    return result.count;
-  });
-  if (rejected !== 1) redirect("/admin?notice=enrollment-unavailable");
+  const notice = await reviewEnrollment(admin.id, formData);
   refreshApprovalViews();
-  redirect("/admin?notice=enrollment-rejected");
+  redirect(`/admin?notice=${notice}`);
 }
 
 export async function adminEnrollCustomerAction(formData: FormData) {
@@ -323,123 +177,9 @@ export async function adminEnrollCustomerAction(formData: FormData) {
 
 export async function reviewProductApplicationAction(formData: FormData) {
   const admin = await requireAdmin();
-  const applicationId = String(formData.get("applicationId") ?? "").trim();
-  const decision = String(formData.get("decision") ?? "");
-  const historyChoice = String(formData.get("historyChoice") ?? "");
-  if (!applicationId || !["approve", "reject"].includes(decision)) redirect("/admin?notice=product-unavailable");
-
-  const application = await db.productApplication.findFirst({
-    where: { id: applicationId, status: "PENDING_APPROVAL" },
-    include: { user: { select: { id: true, email: true, enrollmentStatus: true } } },
-  });
-  if (!application) redirect("/admin?notice=product-unavailable");
-  if (application.user.enrollmentStatus !== "APPROVED") redirect("/admin?notice=enrollment-pending");
-
-  const product = productByCode(application.productCode);
-  if (!product) redirect("/admin?notice=product-unavailable");
-
-  const now = new Date();
-  if (decision === "reject") {
-    const result = await db.productApplication.updateMany({
-      where: { id: application.id, status: "PENDING_APPROVAL" },
-      data: { status: "REJECTED", reviewedById: admin.id, reviewedAt: now },
-    });
-    if (result.count !== 1) redirect("/admin?notice=product-unavailable");
-    refreshApprovalViews();
-    redirect("/admin?notice=product-rejected");
-  }
-
-  const needsHistoryChoice = product.kind === "ACCOUNT" || product.kind === "CREDIT_CARD";
-  if (needsHistoryChoice && !["include", "none"].includes(historyChoice)) {
-    redirect("/admin?notice=product-history-choice");
-  }
-
-  let createdAccountId: string | null = null;
-  let createdCardId: string | null = null;
-  try {
-    await db.$transaction(async (tx) => {
-      const claimed = await tx.productApplication.updateMany({
-        where: { id: application.id, status: "PENDING_APPROVAL" },
-        data: { status: "APPROVED", reviewedById: admin.id, reviewedAt: now },
-      });
-      if (claimed.count !== 1) throw new Error("ALREADY_REVIEWED");
-
-      if (product.kind === "DEBIT_CARD") {
-        const linked = await tx.account.findFirst({
-          where: { id: application.linkedAccountId ?? "", userId: application.userId, status: "ACTIVE" },
-        });
-        if (!linked || !isCheckingLikeType(linked.type)) throw new Error("ACCOUNT_UNAVAILABLE");
-        const existing = await tx.card.findFirst({ where: { accountId: linked.id, kind: "DEBIT", status: { not: "CLOSED" } } });
-        if (existing) throw new Error("CARD_EXISTS");
-        const card = await tx.card.create({
-          data: {
-            accountId: linked.id,
-            last4: allocateCardLast4(application.user.email, `${product.code}:${linked.id}`),
-            brand: "Visa",
-            kind: "DEBIT",
-            dailyLimit: product.dailyLimit ?? 50_000,
-          },
-        });
-        createdCardId = card.id;
-      } else {
-        const account = await tx.account.create({
-          data: {
-            userId: application.userId,
-            type: product.accountType ?? "CHECKING",
-            name: application.nickname?.trim() || product.name,
-            accountNumber: await allocateAccountNumber(tx, application.user.email, `${product.code}:${application.id}`),
-            routingNumber: ROUTING_NUMBER,
-            balance: 0,
-            ...(product.apy ? { apy: product.apy } : {}),
-          },
-        });
-        createdAccountId = account.id;
-        if (product.kind === "CREDIT_CARD") {
-          const card = await tx.card.create({
-            data: {
-              accountId: account.id,
-              last4: allocateCardLast4(application.user.email, `${product.code}:${account.id}`),
-              brand: "Visa",
-              kind: "CREDIT",
-              dailyLimit: product.dailyLimit ?? 200_000,
-              creditLimit: product.creditLimit ?? 1_000_000,
-            },
-          });
-          createdCardId = card.id;
-        }
-      }
-    });
-  } catch (error) {
-    if (error instanceof Error && error.message === "ALREADY_REVIEWED") redirect("/admin?notice=product-unavailable");
-    if (error instanceof Error && error.message === "ACCOUNT_UNAVAILABLE") redirect("/admin?notice=account");
-    if (error instanceof Error && error.message === "CARD_EXISTS") redirect("/admin?notice=product-card-exists");
-    console.error("Product application approval failed", error);
-    redirect("/admin?notice=error");
-  }
-
-  if (createdAccountId || createdCardId) {
-    await db.productApplication.update({
-      where: { id: application.id },
-      data: { createdAccountId, createdCardId },
-    });
-  }
-
-  let historyFailed = false;
-  if (needsHistoryChoice && historyChoice === "include" && createdAccountId) {
-    const account = await db.account.findUnique({ where: { id: createdAccountId } });
-    if (account) {
-      try {
-        await applyProductHistory(db, { id: application.userId, email: application.user.email }, account, product.code);
-      } catch (error) {
-        historyFailed = true;
-        console.error("Failed to provision product history", application.id, error);
-      }
-    }
-  }
-
+  const notice = await reviewProductApplication(admin.id, formData);
   refreshApprovalViews();
-  if (historyFailed) redirect("/admin?notice=product-history-error");
-  redirect(historyChoice === "include" ? "/admin?notice=product-approved-history" : "/admin?notice=product-approved");
+  redirect(`/admin?notice=${notice}`);
 }
 
 export async function adminResetAuthenticatorAction(formData: FormData) {
@@ -494,7 +234,7 @@ export async function adminCreditAction(formData: FormData) {
     activityDateText: formData.get("activityDate"),
   });
   if (!parsed.success) redirect("/admin?notice=credit-error");
-  if (formData.get("confirm") !== "yes") redirect("/admin?notice=credit-confirm");
+  if (formData.get("confirm") !== "yes" || (parsed.data.recipient === ALL_CUSTOMERS && formData.get("bulkConfirm") !== "yes")) redirect("/admin?notice=credit-confirm");
 
   const amount = parseCents(parsed.data.amountText);
   const activityDate = parseActivityDate(parsed.data.activityDateText);

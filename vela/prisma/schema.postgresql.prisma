@@ -90,6 +90,11 @@ model Transaction {
   paymentMethod String? // ACH | WIRE | BILL_PAY | INTERNAL | QUICK_PAY | MOBILE_DEPOSIT
   status       String   @default("COMPLETED") // PENDING_APPROVAL | COMPLETED | REJECTED | PENDING | FAILED
   reference    String? // links paired transfer legs
+  scheduledFor DateTime?
+  approvalMode String? // NORMAL | REAL_LIFE; historical rows may be null
+  scheduleReason String?
+  postingError String?
+  postedAt DateTime?
   balanceAfter Int?
   reviewedById String?
   reviewedAt   DateTime?
@@ -98,6 +103,7 @@ model Transaction {
   @@index([accountId, createdAt])
   @@index([reference])
   @@index([status, createdAt])
+  @@index([status, scheduledFor])
 }
 
 model Card {
@@ -261,5 +267,32 @@ model ProcessorEvent {
   id        String   @id // provider event ID; webhook delivery is idempotent
   provider  String
   type      String
+  createdAt DateTime @default(now())
+}
+
+// Durable private Telegram outbox. No bot tokens, customer secrets or verification amounts.
+model AdminNotification {
+  id String @id
+  kind String
+  target String
+  text String
+  status String @default("PENDING")
+  attempts Int @default(0)
+  nextAttemptAt DateTime @default(now())
+  sentAt DateTime?
+  lastError String?
+  createdAt DateTime @default(now())
+  @@index([status, nextAttemptAt])
+}
+
+// Opaque, expiring callback IDs keep identities and approval parameters off Telegram buttons.
+model TelegramAction {
+  id String @id
+  kind String
+  target String
+  action String
+  payload String @default("{}")
+  expiresAt DateTime
+  usedAt DateTime?
   createdAt DateTime @default(now())
 }

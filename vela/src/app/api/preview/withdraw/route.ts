@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getEffectiveUserId, isSharedPreviewDemoMode } from "@/lib/auth";
 import { db } from "@/lib/db";
+import { availableBalance } from "@/lib/payment-workflow";
 import { lastFourDigits, safeExternalNickname, safeInstitutionName } from "@/lib/external-account-display";
 import { parseCents } from "@/lib/money";
 import { isPreviewApiOriginAllowed, previewCorsHeaders } from "@/lib/preview-api";
@@ -54,7 +55,7 @@ export async function POST(request: Request) {
   if (!destination) return json(request, { error: "Choose a saved external destination." }, 404);
   if (source.status !== "ACTIVE") return json(request, { error: "This source account is not active." }, 400);
 
-  if (source.balance < amount) return json(request, { error: "Insufficient funds for this transfer." }, 409);
+  if (await availableBalance(source.id) < amount) return json(request, { error: "Insufficient funds for this transfer." }, 409);
 
   const reference = `ext_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   const counterparty = `${safeInstitutionName(destination.institutionName)} · ${safeExternalNickname(destination.nickname, destination.accountType)} · •••• ${lastFourDigits(destination.accountMask)}`;
